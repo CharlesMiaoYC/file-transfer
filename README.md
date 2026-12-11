@@ -1,6 +1,8 @@
 # 轻聊：GitHub Pages 点对点聊天
 
-这是一个静态网站。GitHub Pages 托管网页，Firebase Realtime Database 负责房间信令；建立连接后，文字、照片、视频和文件通过 WebRTC 数据通道在两台设备间点对点传输，不会存入 Firebase。双方需要同时在线，单文件限制为 100 MB。
+这是一个静态网站。GitHub Pages 托管网页，Firebase Realtime Database 负责房间信令；建立连接后，文字、照片、视频和文件通过 WebRTC 数据通道在两台设备间点对点传输，不会存入 Firebase。双方需要同时在线，单文件限制为 10 GB。
+
+接收大于 100 MB 的文件需要支持 File System Access API 的浏览器（例如 Chrome 或 Edge），并由接收方选择保存位置；不支持该 API 的浏览器最多可接收 100 MB。传输按块流式读写并限制在途数据，避免把整个大文件载入内存。10 GB 传输可能需要较长时间，期间双方都需保持页面打开。
 
 ## 配置 Firebase
 

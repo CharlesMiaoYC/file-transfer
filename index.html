@@ -147,8 +147,10 @@
     .file-preview { display: block; max-width: min(360px, 65vw); max-height: 280px; margin: 0 0 10px; border-radius: 12px; object-fit: contain; background: #141622; }
     .progress { height: 4px; margin-top: 7px; overflow: hidden; border-radius: 9px; background: #e9ebf2; }
     .progress span { display: block; width: 0; height: 100%; background: var(--brand); transition: width .1s; }
+    .progress-label { display: block; margin-top: 5px; opacity: .75; font-size: 11px; }
     .msg.me .progress { background: #ffffff50; }
     .msg.me .progress span { background: white; }
+    .file-action { margin-top: 8px; }
     .input-area {
       flex-shrink: 0;
       padding: 12px 18px max(14px, env(safe-area-inset-bottom));
@@ -215,12 +217,12 @@
       <div class="chat-box" id="chatBox" aria-live="polite"></div>
       <footer class="input-area">
         <div class="input-row">
-          <input id="fileInput" type="file" multiple accept="image/*,video/*,.pdf,.txt,.zip,.doc,.docx,.xls,.xlsx,.ppt,.pptx">
+          <input id="fileInput" type="file" multiple>
           <button class="icon-button" id="attachBtn" type="button" aria-label="发送文件" title="发送文件或照片、视频" disabled>＋</button>
           <input class="message-input" id="msgInput" type="text" placeholder="输入消息…" autocomplete="off" disabled>
           <button class="primary send-button" id="sendBtn" type="button" disabled>发送</button>
         </div>
-        <p class="input-note">点对点加密传输 · 单个文件最大 100 MB · 需保持双方页面打开</p>
+        <p class="input-note">点对点加密传输 · 单个文件最大 10 GB · 大文件接收需使用支持直接保存文件的浏览器</p>
       </footer>
     </section>
   </main>
@@ -234,7 +236,9 @@
     } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-database.js";
     import firebaseConfig from "./firebase-config.js";
 
-    const MAX_FILE_SIZE = 100 * 1024 * 1024;
+    const MAX_FILE_SIZE = 10 * 1024 * 1024 * 1024;
+    const MEMORY_RECEIVE_LIMIT = 100 * 1024 * 1024;
+    const FLOW_CONTROL_WINDOW = 1024 * 1024;
     const CHUNK_SIZE = 16 * 1024;
     const $ = (id) => document.getElementById(id);
     const joinScreen = $("joinScreen");
@@ -262,8 +266,11 @@
     let stopSignalListener;
     let pendingCandidates = [];
     let activeIncomingFileId;
+    let incomingWriteQueue = Promise.resolve();
     let fileSendQueue = Promise.resolve();
     const receivingFiles = new Map();
+    const pendingFileApprovals = new Map();
+    const outgoingFileAcks = new Map();
 
     function setStatus(text, state = "") {
       statusEl.textContent = text;
@@ -289,6 +296,7 @@
     function formatSize(bytes) {
       if (bytes < 1024) return `${bytes} B`;
       if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+      if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
       return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
     }
 
@@ -298,13 +306,14 @@
       const isImage = file.type.startsWith("image/");
       const isVideo = file.type.startsWith("video/");
       const url = URL.createObjectURL(file);
-      if (isImage || isVideo) {
+      if ((isImage || isVideo) && file.size <= MEMORY_RECEIVE_LIMIT) {
         const preview = document.createElement(isVideo ? "video" : "img");
         preview.className = "file-preview";
         preview.src = url;
         if (isVideo) {
           preview.controls = true;
           preview.playsInline = true;
+          preview.preload = "metadata";
         } else {
           preview.alt = file.name;
         }
@@ -390,14 +399,10 @@
         setStatus("已连接", "online");
         setConnected(true);
       };
-      channel.onclose = () => {
-        setConnected(false);
-        setStatus("连接断开");
-      };
       channel.onerror = () => addSystemMessage("数据通道发生错误。");
       channel.onmessage = ({ data }) => {
         if (typeof data !== "string") {
-          receiveFileChunk(data);
+          queueIncomingChunk(data);
           return;
         }
         let payload;
@@ -410,44 +415,295 @@
         if (payload.kind === "text") {
           addTextMessage(payload.text, false);
         } else if (payload.kind === "file-start") {
-          activeIncomingFileId = payload.id;
-          receivingFiles.set(payload.id, {
-            name: payload.name,
-            type: payload.type || "application/octet-stream",
-            size: payload.size,
-            chunks: [],
-            received: 0
-          });
-          addSystemMessage(`正在接收 ${payload.name}（${formatSize(payload.size)}）…`);
+          offerIncomingFile(payload).catch(showConnectionError);
         } else if (payload.kind === "file-end") {
-          finishReceivingFile(payload.id);
+          finishReceivingFile(payload.id).catch(async (error) => {
+            const transfer = receivingFiles.get(payload.id);
+            if (transfer) await failIncomingFile(transfer, error);
+            else showConnectionError(error);
+          });
         } else if (payload.kind === "file-error") {
-          receivingFiles.delete(payload.id);
-          activeIncomingFileId = undefined;
-          addSystemMessage(`文件传输未完成：${payload.name}`);
+          const approval = pendingFileApprovals.get(payload.id);
+          approval?.resolve({ accepted: false, reason: payload.message || "对方无法继续接收文件。" });
+          const transferError = new Error(payload.message || "接收方写入文件失败。");
+          transferError.remote = true;
+          rejectOutgoingFile(payload.id, transferError);
+          const incoming = receivingFiles.get(payload.id);
+          if (incoming) {
+            receivingFiles.delete(payload.id);
+            if (activeIncomingFileId === payload.id) activeIncomingFileId = undefined;
+            incoming.action.disabled = true;
+            incoming.action.textContent = "传输失败";
+            incoming.progressLabel.textContent = payload.message || "对方无法继续发送。";
+            incoming.writable?.abort().catch(showConnectionError);
+          }
+          addSystemMessage(`文件传输未完成：${payload.name || "文件"}`);
+        } else if (payload.kind === "file-accepted" || payload.kind === "file-rejected") {
+          pendingFileApprovals.get(payload.id)?.resolve({
+            accepted: payload.kind === "file-accepted",
+            reason: payload.reason
+          });
+        } else if (payload.kind === "file-cancel") {
+          const incoming = receivingFiles.get(payload.id);
+          if (incoming) {
+            receivingFiles.delete(payload.id);
+            if (activeIncomingFileId === payload.id) activeIncomingFileId = undefined;
+            incoming.action.disabled = true;
+            incoming.action.textContent = "已取消";
+            incoming.progressLabel.textContent = "发送方取消了传输";
+            incoming.writable?.abort().catch(showConnectionError);
+          }
+        } else if (payload.kind === "file-ack") {
+          acknowledgeOutgoingFile(payload.id, payload.received);
+        } else if (payload.kind === "file-complete") {
+          completeOutgoingFile(payload.id);
         }
+      };
+      channel.onclose = () => {
+        setConnected(false);
+        setStatus("连接断开");
+        for (const approval of pendingFileApprovals.values()) {
+          approval.resolve({ accepted: false, reason: "连接已断开。" });
+        }
+        for (const [id] of outgoingFileAcks) {
+          rejectOutgoingFile(id, new Error("连接已断开。"));
+        }
+        for (const transfer of receivingFiles.values()) {
+          transfer.action.disabled = true;
+          transfer.action.textContent = "传输中断";
+          transfer.progressLabel.textContent = "连接已断开，文件未完成";
+          transfer.writable?.abort().catch(showConnectionError);
+        }
+        receivingFiles.clear();
+        activeIncomingFileId = undefined;
       };
     }
 
-    function receiveFileChunk(chunk) {
-      const file = receivingFiles.get(activeIncomingFileId);
-      if (!file) return;
-      file.chunks.push(chunk);
-      file.received += chunk.byteLength;
+    function sendFileControl(payload) {
+      if (dataChannel?.readyState === "open") dataChannel.send(JSON.stringify(payload));
     }
 
-    function finishReceivingFile(id) {
-      const file = receivingFiles.get(id);
-      if (!file) return;
-      receivingFiles.delete(id);
-      activeIncomingFileId = undefined;
-      const blob = new Blob(file.chunks, { type: file.type });
-      if (blob.size !== file.size) {
-        addSystemMessage(`文件 ${file.name} 接收不完整。`);
+    async function offerIncomingFile(payload) {
+      if (typeof payload.id !== "string" || typeof payload.name !== "string" ||
+          !Number.isSafeInteger(payload.size) || payload.size < 0 ||
+          payload.size > MAX_FILE_SIZE) {
+        sendFileControl({ kind: "file-rejected", id: payload.id, reason: "文件无效或超过 10 GB 上限。" });
         return;
       }
-      addFileMessage(new File([blob], file.name, { type: file.type }), false);
-      addSystemMessage(`已收到 ${file.name}`);
+      if (activeIncomingFileId) {
+        sendFileControl({ kind: "file-rejected", id: payload.id, reason: "当前正在接收另一个文件。" });
+        return;
+      }
+
+      const canWriteToDisk = typeof window.showSaveFilePicker === "function";
+      if (!canWriteToDisk && payload.size > MEMORY_RECEIVE_LIMIT) {
+        sendFileControl({
+          kind: "file-rejected",
+          id: payload.id,
+          reason: "接收超过 100 MB 的文件需要支持直接保存文件的浏览器（如 Chrome 或 Edge 桌面版）。"
+        });
+        addSystemMessage("当前浏览器无法安全接收超过 100 MB 的文件，请改用 Chrome 或 Edge 桌面版。");
+        return;
+      }
+
+      const message = document.createElement("div");
+      message.className = "msg them";
+      const card = document.createElement("div");
+      card.className = "file-card";
+      const icon = document.createElement("span");
+      icon.className = "file-icon";
+      icon.textContent = payload.type?.startsWith("video/") ? "🎬" :
+        payload.type?.startsWith("image/") ? "🖼️" : "📄";
+      const info = document.createElement("span");
+      info.className = "file-info";
+      const name = document.createElement("span");
+      name.className = "file-name";
+      name.textContent = payload.name;
+      const size = document.createElement("span");
+      size.className = "file-size";
+      size.textContent = `${formatSize(payload.size)} · 等待接收确认`;
+      info.append(name, size);
+      card.append(icon, info);
+      const action = document.createElement("button");
+      action.type = "button";
+      action.className = "secondary file-action";
+      action.textContent = canWriteToDisk ? "选择保存位置并接收" : "接收并保存";
+      const progress = document.createElement("div");
+      progress.className = "progress";
+      const bar = document.createElement("span");
+      progress.append(bar);
+      const progressLabel = document.createElement("span");
+      progressLabel.className = "progress-label";
+      progressLabel.textContent = "等待对方确认";
+      message.append(card, action, progress, progressLabel);
+      chatBox.append(message);
+      chatBox.scrollTop = chatBox.scrollHeight;
+
+      const transfer = {
+        id: payload.id,
+        name: payload.name,
+        type: payload.type || "application/octet-stream",
+        size: payload.size,
+        mode: "pending",
+        received: 0,
+        acknowledged: 0,
+        chunks: [],
+        writable: null,
+        message,
+        action,
+        sizeLabel: size,
+        progressBar: bar,
+        progressLabel
+      };
+      receivingFiles.set(payload.id, transfer);
+      activeIncomingFileId = payload.id;
+
+      action.addEventListener("click", async () => {
+        action.disabled = true;
+        try {
+          if (canWriteToDisk) {
+            const handle = await window.showSaveFilePicker({ suggestedName: transfer.name });
+            transfer.writable = await handle.createWritable();
+            transfer.mode = "disk";
+          } else {
+            transfer.mode = "memory";
+          }
+          transfer.sizeLabel.textContent = `${formatSize(transfer.size)} · 接收中`;
+          transfer.progressLabel.textContent = "正在接收…";
+          sendFileControl({ kind: "file-accepted", id: transfer.id });
+        } catch (error) {
+          const reason = error.name === "AbortError" ? "已取消接收。" : "无法创建保存文件。";
+          action.textContent = "未接收";
+          transfer.progressLabel.textContent = reason;
+          receivingFiles.delete(transfer.id);
+          activeIncomingFileId = undefined;
+          sendFileControl({ kind: "file-rejected", id: transfer.id, reason });
+          if (error.name !== "AbortError") showConnectionError(error);
+        }
+      });
+    }
+
+    function queueIncomingChunk(chunk) {
+      incomingWriteQueue = incomingWriteQueue
+        .then(() => receiveFileChunk(chunk))
+        .catch(async (error) => {
+          const transfer = receivingFiles.get(activeIncomingFileId);
+          if (transfer) await failIncomingFile(transfer, error);
+        });
+    }
+
+    async function receiveFileChunk(chunk) {
+      const transfer = receivingFiles.get(activeIncomingFileId);
+      if (!transfer || transfer.mode === "pending") return;
+      if (transfer.received + chunk.byteLength > transfer.size) {
+        throw new Error("接收的数据超过文件声明大小。");
+      }
+      if (transfer.mode === "disk") await transfer.writable.write(chunk);
+      else transfer.chunks.push(chunk);
+      transfer.received += chunk.byteLength;
+      transfer.progressBar.style.width = `${Math.min(100, (transfer.received / transfer.size) * 100)}%`;
+      transfer.progressLabel.textContent = `${formatSize(transfer.received)} / ${formatSize(transfer.size)}`;
+      if (transfer.received - transfer.acknowledged >= FLOW_CONTROL_WINDOW) {
+        transfer.acknowledged = transfer.received;
+        sendFileControl({ kind: "file-ack", id: transfer.id, received: transfer.acknowledged });
+      }
+    }
+
+    async function failIncomingFile(transfer, error) {
+      receivingFiles.delete(transfer.id);
+      if (activeIncomingFileId === transfer.id) activeIncomingFileId = undefined;
+      transfer.action.disabled = true;
+      transfer.action.textContent = "传输失败";
+      transfer.progressLabel.textContent = error.message;
+      await transfer.writable?.abort().catch(() => {});
+      sendFileControl({ kind: "file-error", id: transfer.id, name: transfer.name, message: error.message });
+    }
+
+    async function finishReceivingFile(id) {
+      await incomingWriteQueue;
+      const transfer = receivingFiles.get(id);
+      if (!transfer || transfer.mode === "pending") return;
+      if (transfer.received !== transfer.size) {
+        await failIncomingFile(transfer, new Error("收到的文件大小不完整。"));
+        return;
+      }
+      if (transfer.mode === "disk") {
+        await transfer.writable.close();
+        transfer.action.textContent = "已保存";
+        transfer.progressLabel.textContent = "文件已保存到所选位置";
+        addSystemMessage(`已收到并保存 ${transfer.name}`);
+      } else {
+        const blob = new Blob(transfer.chunks, { type: transfer.type });
+        const receivedFile = new File([blob], transfer.name, { type: transfer.type });
+        transfer.message.remove();
+        addFileMessage(receivedFile, false);
+        addSystemMessage(`已收到 ${transfer.name}`);
+      }
+      transfer.progressBar.style.width = "100%";
+      transfer.sizeLabel.textContent = `${formatSize(transfer.size)} · 已完成`;
+      receivingFiles.delete(id);
+      if (activeIncomingFileId === id) activeIncomingFileId = undefined;
+      sendFileControl({ kind: "file-complete", id });
+    }
+
+    function waitForFileApproval(id) {
+      return new Promise((resolve) => {
+        const timeout = setTimeout(() => {
+          pendingFileApprovals.delete(id);
+          resolve({ accepted: false, reason: "接收方暂未确认。" });
+        }, 5 * 60 * 1000);
+        pendingFileApprovals.set(id, {
+          resolve: (result) => {
+            clearTimeout(timeout);
+            pendingFileApprovals.delete(id);
+            resolve(result);
+          }
+        });
+      });
+    }
+
+    function waitForFileAck(id, targetBytes) {
+      const transfer = outgoingFileAcks.get(id);
+      if (!transfer) return Promise.reject(new Error("文件传输已取消。"));
+      if (transfer.acknowledged >= targetBytes) return Promise.resolve();
+      return new Promise((resolve, reject) => {
+        transfer.waiters.push({ targetBytes, resolve, reject });
+      });
+    }
+
+    function waitForFileCompletion(id) {
+      const transfer = outgoingFileAcks.get(id);
+      if (!transfer) return Promise.reject(new Error("文件传输已取消。"));
+      return new Promise((resolve, reject) => {
+        transfer.completion = { resolve, reject };
+      });
+    }
+
+    function completeOutgoingFile(id) {
+      const transfer = outgoingFileAcks.get(id);
+      if (!transfer?.completion) return;
+      transfer.completion.resolve();
+      transfer.completion = null;
+    }
+
+    function acknowledgeOutgoingFile(id, received) {
+      const transfer = outgoingFileAcks.get(id);
+      if (!transfer || !Number.isSafeInteger(received)) return;
+      transfer.acknowledged = Math.max(transfer.acknowledged, received);
+      transfer.waiters = transfer.waiters.filter((waiter) => {
+        if (transfer.acknowledged < waiter.targetBytes) return true;
+        waiter.resolve();
+        return false;
+      });
+    }
+
+    function rejectOutgoingFile(id, error) {
+      const transfer = outgoingFileAcks.get(id);
+      if (!transfer) return;
+      for (const waiter of transfer.waiters) waiter.reject(error);
+      transfer.waiters = [];
+      transfer.completion?.reject(error);
+      transfer.completion = null;
     }
 
     async function handleSignal(signal) {
@@ -539,19 +795,35 @@
     }
 
     function waitForBuffer(channel) {
+      if (channel.readyState !== "open") return Promise.reject(new Error("连接已断开。"));
       if (channel.bufferedAmount < 1024 * 1024) return Promise.resolve();
       return new Promise((resolve, reject) => {
-        const timeout = setTimeout(() => reject(new Error("文件传输超时。")), 30000);
-        channel.addEventListener("bufferedamountlow", () => {
-          clearTimeout(timeout);
+        const cleanup = () => {
+          channel.removeEventListener("bufferedamountlow", onLow);
+          channel.removeEventListener("close", onClose);
+        };
+        const onLow = () => {
+          cleanup();
           resolve();
-        }, { once: true });
+        };
+        const onClose = () => {
+          cleanup();
+          reject(new Error("连接已断开。"));
+        };
+        channel.addEventListener("bufferedamountlow", onLow, { once: true });
+        channel.addEventListener("close", onClose, { once: true });
+        if (channel.readyState !== "open") onClose();
+        else if (channel.bufferedAmount < 1024 * 1024) onLow();
       });
     }
 
     async function sendFile(file) {
       if (file.size > MAX_FILE_SIZE) {
-        addSystemMessage(`${file.name} 超过 100 MB，暂不支持发送。`);
+        addSystemMessage(`${file.name} 超过 10 GB 上限，无法发送。`);
+        return;
+      }
+      if (!dataChannel || dataChannel.readyState !== "open") {
+        addSystemMessage("连接已断开，无法发送文件。");
         return;
       }
       const id = crypto.randomUUID();
@@ -560,23 +832,43 @@
       const bar = document.createElement("span");
       progress.append(bar);
       addFileMessage(file, true, progress);
+      outgoingFileAcks.set(id, { acknowledged: 0, waiters: [], completion: null });
       try {
+        const approvalPromise = waitForFileApproval(id);
         dataChannel.send(JSON.stringify({
           kind: "file-start", id, name: file.name, type: file.type, size: file.size
         }));
+        const approval = await approvalPromise;
+        if (!approval.accepted) {
+          sendFileControl({ kind: "file-cancel", id });
+          addSystemMessage(`${file.name} 未发送：${approval.reason || "接收方未确认。"}`);
+          return;
+        }
+        let lastAcknowledged = 0;
         for (let offset = 0; offset < file.size; offset += CHUNK_SIZE) {
           if (dataChannel.readyState !== "open") throw new Error("连接已断开。");
           await waitForBuffer(dataChannel);
           const chunk = await file.slice(offset, offset + CHUNK_SIZE).arrayBuffer();
           dataChannel.send(chunk);
-          bar.style.width = `${Math.min(100, ((offset + chunk.byteLength) / file.size) * 100)}%`;
+          const sent = offset + chunk.byteLength;
+          bar.style.width = `${Math.min(100, (sent / file.size) * 100)}%`;
+          if (sent - lastAcknowledged >= FLOW_CONTROL_WINDOW) {
+            await waitForFileAck(id, sent);
+            lastAcknowledged = sent;
+          }
         }
+        const completionPromise = waitForFileCompletion(id);
         dataChannel.send(JSON.stringify({ kind: "file-end", id }));
+        await completionPromise;
         addSystemMessage(`已发送 ${file.name}`);
       } catch (error) {
         console.error(error);
-        dataChannel?.readyState === "open" && dataChannel.send(JSON.stringify({ kind: "file-error", id, name: file.name }));
+        pendingFileApprovals.get(id)?.resolve({ accepted: false, reason: error.message });
+        if (!error.remote) sendFileControl({ kind: "file-error", id, name: file.name, message: error.message });
         addSystemMessage(`${file.name} 发送失败：${error.message}`);
+      } finally {
+        pendingFileApprovals.delete(id);
+        outgoingFileAcks.delete(id);
       }
     }
 
@@ -584,6 +876,11 @@
       setConnected(false);
       stopPresenceListener?.();
       stopSignalListener?.();
+      for (const transfer of receivingFiles.values()) {
+        await transfer.writable?.abort().catch(() => {});
+      }
+      receivingFiles.clear();
+      activeIncomingFileId = undefined;
       peerConnection?.close();
       peerConnection = null;
       dataChannel = null;
