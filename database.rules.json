@@ -4,8 +4,16 @@
     ".write": false,
     "rooms": {
       "$roomId": {
-        ".read": "auth != null",
-        ".write": "auth != null"
+        "presence": {
+          ".read": true,
+          ".write": true
+        },
+        "signals": {
+          "$sessionId": {
+            ".read": true,
+            ".write": true
+          }
+        }
       }
     }
   }

@@ -229,7 +229,6 @@
 
   <script type="module">
     import { initializeApp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
-    import { getAuth, signInAnonymously } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
     import {
       getDatabase, ref, set, push, onValue, onChildAdded, onDisconnect,
       runTransaction, remove
@@ -745,14 +744,16 @@
 
     async function enterRoom(room) {
       const app = initializeApp(firebaseConfig);
-      const auth = getAuth(app);
-      await signInAnonymously(auth);
       database = getDatabase(app);
       peerId = crypto.randomUUID();
 
       const presenceRef = ref(database, `rooms/${room}/presence`);
       const transaction = await runTransaction(presenceRef, (current) => {
-        const active = current?.peers || {};
+        const peers = current?.peers || {};
+        const cutoff = Date.now() - 10 * 60 * 1000;
+        const active = Object.fromEntries(
+          Object.entries(peers).filter(([, peer]) => !peer?.joinedAt || peer.joinedAt >= cutoff)
+        );
         const activeIds = Object.keys(active);
         if (activeIds.length >= 2) return;
         const nextSession = activeIds.length === 0 ? crypto.randomUUID() : current.sessionId;
@@ -769,6 +770,7 @@
       const signalRef = ref(database, `rooms/${room}/signals/${sessionId}`);
       stopSignalListener = onChildAdded(signalRef, (snapshot) => {
         handleSignal(snapshot.val()).catch(showConnectionError);
+        remove(snapshot.ref).catch(console.error);
       });
 
       stopPresenceListener = onValue(presenceRef, (snapshot) => {

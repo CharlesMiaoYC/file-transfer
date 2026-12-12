@@ -7,7 +7,7 @@
 ## 配置 Firebase
 
 1. 在 [Firebase Console](https://console.firebase.google.com/) 新建项目并添加 Web 应用。
-2. 在 **Authentication → Sign-in method** 启用 **Anonymous** 登录。
+2. 本版本的房间信令不要求用户登录；无需启用 Anonymous 登录。
 3. 在 **Realtime Database** 创建数据库。复制其数据库 URL 和 Web 应用配置。
 4. 将 Firebase Web 配置填入根目录的 `firebase-config.js`。此配置是浏览器端公开标识，不要填入服务账号密钥。
 5. 在 Realtime Database 的 **Rules** 页发布 `database.rules.json` 中的规则。
