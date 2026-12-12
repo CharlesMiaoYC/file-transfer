@@ -343,6 +343,7 @@
     let stopPresenceListener;
     let stopSignalListener;
     let pendingCandidates = [];
+    let offerRetryTimer;
     let activeIncomingFileId;
     let incomingWriteQueue = Promise.resolve();
     let fileSendQueue = Promise.resolve();
@@ -440,7 +441,21 @@
     function makePeerConnection() {
       if (peerConnection) return peerConnection;
       const connection = new RTCPeerConnection({
-        iceServers: [{ urls: "stun:stun.l.google.com:19302" }]
+        iceServers: [
+          { urls: "stun:stun.l.google.com:19302" },
+          { urls: "stun:stun1.l.google.com:19302" },
+          {
+            urls: [
+              "turn:openrelay.metered.ca:80",
+              "turn:openrelay.metered.ca:80?transport=tcp",
+              "turn:openrelay.metered.ca:443",
+              "turn:openrelay.metered.ca:443?transport=tcp",
+              "turns:openrelay.metered.ca:443?transport=tcp"
+            ],
+            username: "openrelayproject",
+            credential: "openrelayproject"
+          }
+        ]
       });
       peerConnection = connection;
       connection.onicecandidate = ({ candidate }) => {
@@ -449,6 +464,7 @@
       connection.onconnectionstatechange = () => {
         if (peerConnection !== connection) return;
         if (connection.connectionState === "connected") {
+          clearTimeout(offerRetryTimer);
           setStatus("已连接", "online");
           setConnected(true);
           addSystemMessage("点对点连接已建立。文字和文件仅在双方设备间传输。");
@@ -474,6 +490,7 @@
       channel.binaryType = "arraybuffer";
       channel.bufferedAmountLowThreshold = 256 * 1024;
       channel.onopen = () => {
+        clearTimeout(offerRetryTimer);
         setStatus("已连接", "online");
         setConnected(true);
       };
@@ -814,6 +831,15 @@
       const offer = await connection.createOffer();
       await connection.setLocalDescription(offer);
       await sendSignal("offer", { offer: connection.localDescription.toJSON() });
+      clearTimeout(offerRetryTimer);
+      offerRetryTimer = setTimeout(async () => {
+        if (!peerConnection || peerConnection.connectionState === "connected") return;
+        if (members.length === 2 && members[0] === peerId) {
+          startedSession = "";
+          setStatus("正在重试连接…", "waiting");
+          await negotiateIfReady().catch(showConnectionError);
+        }
+      }, 8000);
     }
 
     function showConnectionError(error) {
@@ -955,6 +981,7 @@
 
     async function leaveRoom() {
       setConnected(false);
+      clearTimeout(offerRetryTimer);
       stopPresenceListener?.();
       stopSignalListener?.();
       for (const transfer of receivingFiles.values()) {

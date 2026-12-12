@@ -21,4 +21,4 @@
 2. 仓库 **Settings → Pages → Build and deployment** 选择 **GitHub Actions**。
 3. 推送到 `main` 后，工作流会自动部署；完成后可在 Pages 设置中打开网站地址。
 
-GitHub Pages 仅托管网页，不提供信令或 TURN 中继服务。当前使用公共 STUN 服务；部分校园网、公司网或严格 NAT 环境可能需要额外部署 TURN 服务才能连接。
+GitHub Pages 仅托管网页，不提供信令或 TURN 中继服务。当前使用公共 STUN 服务，并配置 Open Relay 公共 TURN 作为严格 NAT 环境的兜底中继。公共 TURN 不保证长期可用；长期使用或企业网络环境建议部署自有 coturn 服务并替换前端配置。
